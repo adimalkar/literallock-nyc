@@ -4,6 +4,7 @@ A name alone never establishes identity. If several CAMIS values share the name,
 distinguishing attributes the user actually typed: borough, ZIP code, or the street's core name.
 Exactly one surviving candidate is *proposed* (the user confirms); otherwise identity stays ambiguous.
 """
+from datetime import date as calendar_date
 import re
 
 BOROUGHS = {"MANHATTAN": "Manhattan", "BROOKLYN": "Brooklyn", "QUEENS": "Queens", "BRONX": "Bronx",
@@ -77,12 +78,27 @@ MONTHS = {m: i for i, m in enumerate(["JANUARY", "FEBRUARY", "MARCH", "APRIL", "
                                        "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER"], start=1)}
 
 
+def _valid_calendar_date(year, month, day):
+    try:
+        calendar_date(year, month, day)
+        return True
+    except ValueError:
+        return False
+
+
 def _dates_in(question):
     """Explicit dates the user typed: ISO YYYY-MM-DD or 'October 5[, 2026]'. Returns (month, day, year|None)."""
-    out = [(int(m), int(d), int(y)) for y, m, d in re.findall(r"\b(\d{4})-(\d{2})-(\d{2})\b", question)]
+    out = []
+    for y, m, d in re.findall(r"\b(\d{4})-(\d{2})-(\d{2})\b", question):
+        yy, mm, dd = int(y), int(m), int(d)
+        if _valid_calendar_date(yy, mm, dd):
+            out.append((mm, dd, yy))
     for mon, day, year in re.findall(r"\b(January|February|March|April|May|June|July|August|September|October|"
                                      r"November|December)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b", question, re.I):
-        out.append((MONTHS[mon.upper()], int(day), int(year) if year else None))
+        mm, dd = MONTHS[mon.upper()], int(day)
+        yy = int(year) if year else None
+        if _valid_calendar_date(yy if yy is not None else 2024, mm, dd):
+            out.append((mm, dd, yy))
     return out
 
 
@@ -100,7 +116,8 @@ def auto_scope(question, groups):
     if res["camis"]:
         camis = res["camis"]
         steps += res["evidence"] + [f"→ CAMIS {camis} ({res['candidates'][camis]['dba']}, {res['candidates'][camis]['address']})"]
-        dates = sorted({g["inspection_date_key"] for g in groups if g["camis"] == camis}, reverse=True)
+        dates = sorted({g["inspection_date_key"] for g in groups if g["camis"] == camis and g.get("inspection_date_key")},
+                       reverse=True)
         wanted = _dates_in(question)
         date = None
         if wanted:
@@ -114,10 +131,13 @@ def auto_scope(question, groups):
                 steps.append(f"your date matches {len(match)} years in this snapshot → using the most recent, {date}")
             else:
                 # Keep the user's explicit date even if absent; exact recovery then reports the gap honestly.
-                year = year or int(max(d for g in groups for d in [g["inspection_date_key"]] if d)[:4])
-                date = f"{year:04d}-{mon:02d}-{day:02d}"
-                steps.append(f"date {date} taken from your words (year assumed from snapshot if not given); "
-                             "not among this restaurant's snapshot dates")
+                if year is None:
+                    years = [int(d[:4]) for g in groups for d in [g.get("inspection_date_key")] if d]
+                    year = max(years) if years else None
+                if year is not None and _valid_calendar_date(year, mon, day):
+                    date = f"{year:04d}-{mon:02d}-{day:02d}"
+                    steps.append(f"date {date} taken from your words (year assumed from snapshot if not given); "
+                                 "not among this restaurant's snapshot dates")
         if date is None:
             date = dates[0] if dates else None
             steps.append(f"no date given → {date}, the latest date in this snapshot for this CAMIS "

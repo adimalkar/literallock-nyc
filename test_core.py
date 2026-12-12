@@ -8,6 +8,7 @@ from evidence import fuse, select_bundle
 from recovery import recover
 from answer import validate_answer
 from demo import run
+from resolve import auto_scope
 
 
 def group(**updates):
@@ -204,3 +205,136 @@ def test_concurrent_ledger_updates_do_not_race(tmp_path):
     assert saved["runs"] == 40 and saved["runs_with_rejections"] == 20
     assert saved["reasons"]["QUOTE_MISSING"]["seen"] == 20
     assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_auto_scope_handles_none_dates_and_empty_date_catalog():
+    groups = [
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BOULEVARD, Bronx 10473",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": "10473", "inspection_date_key": None},
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BOULEVARD, Bronx 10473",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": "10473", "inspection_date_key": "2026-10-05"},
+    ]
+    s = auto_scope("What did Subway in the Bronx get?", groups)
+    assert s["mode"] == "entity" and s["camis"] == "41367337" and s["date"] == "2026-10-05"
+
+    only_none = [groups[0]]
+    s2 = auto_scope("What did Subway in the Bronx get on October 5?", only_none)
+    assert s2["mode"] == "entity" and s2["camis"] == "41367337" and s2["date"] is None
+
+
+def test_auto_scope_ignores_invalid_calendar_dates():
+    groups = [
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BOULEVARD, Bronx 10473",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": "10473", "inspection_date_key": "2026-10-05"},
+    ]
+    for q in [
+        "What did Subway in the Bronx get on 2026-02-30?",
+        "What did Subway in the Bronx get on May 99?",
+        "What did Subway in the Bronx get on February 29?",
+    ]:
+        s = auto_scope(q, groups)
+        assert s["date"] == "2026-10-05"
+        assert make_query(q, s["camis"], s["date"]).inspection_date_key == "2026-10-05"
+
+    leap = auto_scope("What did Subway in the Bronx get on February 29, 2024?", groups)
+    assert leap["date"] == "2024-02-29"
+    assert make_query("q", leap["camis"], leap["date"]).inspection_date_key == "2024-02-29"
+
+
+def test_validate_answer_preserves_first_raw_row_failure_and_handles_null_fields():
+    source = group(
+        raw_row_ids=["row-1", "row-2"],
+        raw_rows=[{"row_id": "row-1", "fields": {"camis": "00123456",
+                   "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}}],
+        score_values=["12", "20"],
+    )
+    claim = dict(text="Score 12: Recorded unit fixture description.", camis="00123456",
+                 inspection_date_key="2026-01-01", inspection_type="unit-type",
+                 source_ids=["unit-source"],
+                 excerpts=[dict(source_id="unit-source", quote="Recorded unit fixture description.")])
+    ans = ModelAnswer.model_validate(dict(
+        claims=[claim], gaps=[], overall_status="partial",
+        assessments=[dict(requirement_id=r, status="supported", source_ids=["unit-source"], reason="ok")
+                     for r in query().requirements],
+    ))
+    claims, gaps, _ = validate_answer(ans, query(), [source])
+    assert claims == []
+    assert any("PROVENANCE_MISSING: removed claim:" in g for g in gaps)
+    assert not any("GROUP_CONFLICT: removed claim:" in g for g in gaps)
+
+    null_fields_source = group(raw_rows=[{"row_id": "unit-row", "fields": None}])
+    claims2, gaps2, _ = validate_answer(model_answer(), query(), [null_fields_source])
+    assert claims2 == []
+    assert any("CLAIM_SCOPE_MISMATCH: removed claim:" in g for g in gaps2)
+
+
+def test_validate_answer_rejects_out_of_scope_or_unprovenanced_assessments():
+    bad_scope = group(group_id="wrong-camis", camis="99999999")
+    ans = ModelAnswer.model_validate(dict(
+        claims=[], gaps=[], overall_status="supported",
+        assessments=[dict(requirement_id=r, status="supported", source_ids=["wrong-camis"], reason="bad")
+                     for r in query().requirements],
+    ))
+    claims, gaps, status = validate_answer(ans, query(), [bad_scope])
+    assert claims == [] and status == "insufficient"
+    assert any("CLAIM_SCOPE_MISMATCH: assessment" in g for g in gaps)
+    assert any("REQUIREMENT_UNKNOWN:" in g for g in gaps)
+
+
+def test_retry_kept_when_equal_valid_claims_have_fewer_rejections(tmp_path):
+    valid_claim = dict(text="Recorded unit fixture description.", camis="00123456",
+                       inspection_date_key="2026-01-01", inspection_type="unit-type",
+                       source_ids=["unit-source"],
+                       excerpts=[dict(source_id="unit-source", quote="Recorded unit fixture description.")])
+    invalid_claim = dict(text="Invented text.", camis="00123456",
+                         inspection_date_key="2026-01-01", inspection_type="unit-type",
+                         source_ids=["unit-source"],
+                         excerpts=[dict(source_id="unit-source", quote="invented quote")])
+    assessments = [dict(requirement_id=r, status="supported", source_ids=["unit-source"], reason="fixture")
+                   for r in query().requirements]
+    attempt1 = ModelAnswer.model_validate(dict(claims=[valid_claim, invalid_claim], gaps=[],
+                                               overall_status="partial", assessments=assessments))
+    attempt2 = ModelAnswer.model_validate(dict(claims=[valid_claim], gaps=[],
+                                               overall_status="partial", assessments=assessments))
+
+    class Chat:
+        calls = 0
+
+        def parse(self, **kwargs):
+            Chat.calls += 1
+            parsed = attempt1 if Chat.calls == 1 else attempt2
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=parsed, content=None))])
+
+    hit = SearchHit(group_id="unit-source", rank=1, score=1.0, group=group())
+    ledger = tmp_path / "lessons.json"
+    r = run(query(), lambda q, limit: [hit], lambda q, limit: [], None, "unit-index",
+            SimpleNamespace(chat=Chat()), "unit-model", {}, lessons_path=ledger)
+    assert len(r.claims) == 1
+    assert not any("QUOTE_MISSING: removed claim:" in g for g in r.gaps)
+    assert any("retry kept" in g for g in r.gaps)
+    saved = json.loads(ledger.read_text())
+    assert saved["retries_improved"] == 1
+    assert saved["reasons"]["QUOTE_MISSING"] == {"seen": 1, "fixed_by_retry": 1}
+
+
+def test_recovery_does_not_duplicate_existing_rejected_candidates():
+    wrong = group(group_id="wrong-group", camis="99999999")
+    hit = SearchHit(group_id="wrong-group", rank=1, score=1.0, group=wrong)
+
+    class Elastic:
+        def search(self, **kwargs):
+            return {"hits": {"total": {"value": 1}, "hits": [{"_source": wrong.model_dump()}]}}
+
+    r = run(query(), lambda q, limit: [hit], lambda q, limit: [], Elastic(), "owned")
+    assert [c["group_id"] for c in r.candidates] == ["wrong-group"]
+
+
+def test_make_query_validates_question_and_inspection_type():
+    with pytest.raises(ValueError):
+        make_query(None)
+    with pytest.raises(ValueError):
+        make_query("   ")
+    with pytest.raises(ValueError):
+        make_query("findings", "00123456", "2026-10-05", "")
+    with pytest.raises(ValueError):
+        make_query("findings", inspection_type="")

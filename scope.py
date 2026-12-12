@@ -4,15 +4,17 @@ from contracts import QuerySpec, InspectionGroup
 
 
 def make_query(question, camis=None, inspection_date_key=None, inspection_type=None, borough=None):
-    if not question.strip():
+    if not isinstance(question, str) or not question.strip():
         raise ValueError("Question is required")
     if camis is not None:
         if not isinstance(camis, str) or not camis.strip() or camis != camis.strip():
             raise ValueError("CAMIS must be an explicit nonempty string")
         if not inspection_date_key:
             raise ValueError("Select an inspection date with CAMIS")
-    elif inspection_date_key or inspection_type:
+    elif inspection_date_key is not None or inspection_type is not None:
         raise ValueError("Date/type narrowing requires an explicit CAMIS")
+    if inspection_type is not None and (not isinstance(inspection_type, str) or not inspection_type.strip()):
+        raise ValueError("Inspection type must be a nonempty string or None")
     if inspection_date_key:
         if date.fromisoformat(inspection_date_key).isoformat() != inspection_date_key:
             raise ValueError("Inspection date must be YYYY-MM-DD")
