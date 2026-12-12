@@ -36,7 +36,8 @@ def run(query, lexical_search, semantic_search, es, index, mistral_client=None,
     if query.camis and not any(r["accepted"] for r in result.candidates):
         if time.monotonic() - start < deadline_seconds:
             rows, gaps, total = recover(es, index, query, result.counters)
-            result.candidates.extend(rows)
+            existing_ids = {r["group_id"] for r in result.candidates}
+            result.candidates.extend(r for r in rows if r["group_id"] not in existing_ids)
             result.gaps.extend(gaps)
             result.recovery_total = total
             emit("recovery", rows=rows, gaps=gaps, total=total)
@@ -77,7 +78,7 @@ def run(query, lexical_search, semantic_search, es, index, mistral_client=None,
                         retry_codes = removed_reasons(g2)
                         result.attempts.append({"attempt": 2, "proposed": len(a2.claims), "retained": len(c2),
                                                 "removed_reasons": retry_codes})
-                        if len(c2) > len(claims):  # keep the attempt with more code-verified claims
+                        if len(c2) > len(claims) or (len(c2) == len(claims) > 0 and len(retry_codes) < len(first_codes)):
                             chosen, retry_used = (a2, c2, g2, s2), True
                     except Exception as exc:
                         retry_codes = []

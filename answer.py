@@ -120,6 +120,12 @@ def validate_answer(answer, query, groups):
         if any(s not in sources for s in assessment.source_ids):
             gaps.append("CITATION_UNKNOWN: assessment cites unavailable evidence")
             continue
+        if any(not admission(query, sources[s])[0] for s in assessment.source_ids):
+            gaps.append("CLAIM_SCOPE_MISMATCH: assessment cites out-of-scope evidence")
+            continue
+        if any(not sources[s].raw_row_ids for s in assessment.source_ids):
+            gaps.append("PROVENANCE_MISSING: assessment cites evidence without raw rows")
+            continue
         if assessment.status == "supported" and not assessment.source_ids:
             gaps.append("VALIDATION_FAILED: supported assessment lacks sources")
             continue
@@ -155,17 +161,20 @@ def validate_answer(answer, query, groups):
             for g in cited:
                 raw_rows = getattr(g, "raw_rows", None)
                 if raw_rows is not None:
-                    retained = {row.get("row_id"): row.get("fields", {}) for row in raw_rows}
+                    retained = {row.get("row_id"): (row.get("fields") or {}) for row in raw_rows}
                     if any(rid not in retained for rid in g.raw_row_ids):
                         reason = "PROVENANCE_MISSING"
+                        break
                     if any(fields.get("camis") != g.camis or
                            str(fields.get("inspection_date", ""))[:10] != g.inspection_date_key or
                            fields.get("inspection_type") != g.inspection_type
                            for fields in retained.values()):
                         reason = "CLAIM_SCOPE_MISMATCH"
+                        break
                 scalar_conflict = any(len(getattr(g, field, []) or []) > 1 for field in ["grade_values", "score_values"])
                 if scalar_conflict and re.search(r"\b(grade|score)\b", claim.text, re.I):
                     reason = "GROUP_CONFLICT"
+                    break
         if reason:
             gaps.append(f"{reason}: removed claim: {claim.text}")
         else:
