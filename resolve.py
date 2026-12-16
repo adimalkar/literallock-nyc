@@ -18,15 +18,36 @@ def _norm(text):
     return " " + re.sub(r"[^A-Z0-9]+", " ", (text or "").upper()).strip() + " "
 
 
+def _find_spans(q, name):
+    needle = f" {name} "
+    spans = []
+    start = 0
+    while (pos := q.find(needle, start)) != -1:
+        spans.append((pos + 1, pos + 1 + len(name)))
+        start = pos + 1
+    return spans
+
+
 def name_matches(question, groups):
     """Distinct CAMIS whose DBA appears as a whole word sequence in the question."""
     q = _norm(question)
-    hits = {}
+    matched = {}
     for g in groups:
-        name = _norm(g["dba"]).strip()
-        if len(name) >= 4 and f" {name} " in q:
-            hits.setdefault(g["camis"], g)
-    return hits
+        camis = g["camis"]
+        if camis in matched:
+            continue
+        name = _norm(g.get("dba")).strip()
+        if len(name) >= 4:
+            spans = _find_spans(q, name)
+            if spans:
+                matched[camis] = (g, spans)
+    all_spans = [span for _, spans in matched.values() for span in spans]
+    # Drop shorter DBA matches whose every occurrence falls strictly inside a longer matched DBA.
+    return {
+        camis: g
+        for camis, (g, spans) in matched.items()
+        if any(not any(s1 <= s and e <= e1 and (s, e) != (s1, e1) for s1, e1 in all_spans) for s, e in spans)
+    }
 
 
 def _street_core(street):
@@ -37,12 +58,12 @@ def signals(question, g):
     """Attributes of candidate g that the user explicitly typed."""
     q = _norm(question)
     found = []
-    boro = (g.get("boro") or "").upper()
+    boro = _norm(g.get("boro")).strip()
     if boro and f" {boro} " in q:
         found.append(f"borough '{g['boro']}'")
-    zipcode = g.get("zipcode")
+    zipcode = _norm(g.get("zipcode")).strip()
     if zipcode and f" {zipcode} " in q:
-        found.append(f"ZIP '{zipcode}'")
+        found.append(f"ZIP '{str(g['zipcode']).strip()}'")
     core = _street_core(g.get("street"))
     if core and all(f" {t} " in q for t in core):
         found.append(f"street '{g['street'].strip()}'")
