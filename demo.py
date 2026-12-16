@@ -83,6 +83,9 @@ def run(query, lexical_search, semantic_search, es, index, mistral_client=None,
                     except Exception as exc:
                         retry_codes = []
                         result.attempts.append({"attempt": 2, "error": type(exc).__name__})
+                        result.gaps.append(f"RETRY_FAILED: {type(exc).__name__}; kept attempt 1")
+                elif first_codes and self_correct and remaining_ms <= 0:
+                    result.gaps.append("TIME_BUDGET: self-correction retry skipped")
                 answer, result.claims, gaps, result.status = chosen
                 result.model_response = answer.model_dump()
                 result.gaps.extend(gaps)

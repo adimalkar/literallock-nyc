@@ -337,4 +337,150 @@ def test_make_query_validates_question_and_inspection_type():
     with pytest.raises(ValueError):
         make_query("findings", "00123456", "2026-10-05", "")
     with pytest.raises(ValueError):
+        make_query("findings", "00123456", "2026-10-05", " unit-type ")
+    with pytest.raises(ValueError):
         make_query("findings", inspection_type="")
+    with pytest.raises(ValueError):
+        make_query("findings", "00123456", 20261005)
+    with pytest.raises(ValueError):
+        make_query("findings", borough="")
+    with pytest.raises(ValueError):
+        make_query("findings", borough="   ")
+    with pytest.raises(ValueError):
+        make_query("findings", borough=" Queens ")
+    with pytest.raises(ValueError):
+        make_query("findings", borough=123)
+
+
+def test_resolve_subsumes_prefix_dba_unless_separately_named():
+    from resolve import resolve
+    groups = [
+        {"camis": "41492331", "dba": "SANDRO'S LATIN FOOD", "address": "23-10 23 AVE",
+         "boro": "Queens", "street": "23 AVENUE", "zipcode": "11105", "inspection_date_key": "2026-10-05"},
+        {"camis": "50123175", "dba": "SANDRO'S", "address": "306 E 86 ST",
+         "boro": "Manhattan", "street": "EAST 86 STREET", "zipcode": "10028", "inspection_date_key": "2026-10-05"},
+        {"camis": "50123287", "dba": "STARBUCKS COFFEE #65494", "address": "100 E 53 ST",
+         "boro": "Manhattan", "street": "2 AVENUE", "zipcode": "10022", "inspection_date_key": "2026-10-05"},
+        {"camis": "41006744", "dba": "STARBUCKS", "address": "1500 8 AVE",
+         "boro": "Manhattan", "street": "8 AVENUE", "zipcode": "10036", "inspection_date_key": "2026-10-05"},
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BLVD",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": "10473", "inspection_date_key": "2026-10-05"},
+        {"camis": "41456579", "dba": "SUBWAY", "address": "2000 CHURCH AVE",
+         "boro": "Brooklyn", "street": "CHURCH AVENUE", "zipcode": "11226 ", "inspection_date_key": "2026-10-05"},
+    ]
+    r1 = resolve("What did inspectors find at Sandro's Latin Food?", groups)
+    assert r1["status"] == "unique_name" and r1["camis"] == "41492331"
+
+    r2 = resolve("What did inspectors find at Sandro's?", groups)
+    assert r2["status"] == "unique_name" and r2["camis"] == "50123175"
+
+    r3 = resolve("Compare Sandro's and Sandro's Latin Food", groups)
+    assert r3["status"] == "ambiguous" and set(r3["candidates"]) == {"41492331", "50123175"}
+
+    r4 = resolve("What did inspectors find at Starbucks Coffee #65494?", groups)
+    assert r4["status"] == "unique_name" and r4["camis"] == "50123287"
+
+    r5 = resolve("Subway 11226", groups)
+    assert r5["status"] == "resolved_by_attributes" and r5["camis"] == "41456579"
+
+    r6 = resolve("What violations were recorded at Subway?", groups)
+    assert r6["status"] == "ambiguous" and set(r6["candidates"]) == {"41367337", "41456579"}
+
+
+def test_validate_answer_rejects_assessment_with_bad_raw_rows():
+    missing_raw = group(
+        raw_row_ids=["row-1", "row-2"],
+        raw_rows=[{"row_id": "row-1", "fields": {"camis": "00123456",
+                   "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}}],
+    )
+    ans = ModelAnswer.model_validate(dict(
+        claims=[], gaps=[], overall_status="supported",
+        assessments=[dict(requirement_id=r, status="supported", source_ids=["unit-source"], reason="ok")
+                     for r in query().requirements],
+    ))
+    _, gaps, status = validate_answer(ans, query(), [missing_raw])
+    assert status == "insufficient"
+    assert any("PROVENANCE_MISSING: assessment" in g for g in gaps)
+    assert any("REQUIREMENT_UNKNOWN:" in g for g in gaps)
+
+    mismatched_raw = group(
+        raw_rows=[{"row_id": "unit-row", "fields": {"camis": "99999999",
+                   "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}}],
+    )
+    _, gaps2, status2 = validate_answer(ans, query(), [mismatched_raw])
+    assert status2 == "insufficient"
+    assert any("CLAIM_SCOPE_MISMATCH: assessment" in g for g in gaps2)
+    assert any("REQUIREMENT_UNKNOWN:" in g for g in gaps2)
+
+
+def test_ledger_handles_non_dict_json_and_missing_parent(tmp_path):
+    from answer import load_ledger, lessons_from, update_ledger
+
+    bad_list = tmp_path / "list.json"
+    bad_list.write_text("[]")
+    loaded = load_ledger(bad_list)
+    assert loaded == {"runs": 0, "runs_with_rejections": 0, "retries": 0, "retries_improved": 0, "reasons": {}}
+    assert lessons_from(loaded) == []
+
+    nested = tmp_path / "nested" / "dir" / "lessons.json"
+    bad_partial = tmp_path / "partial.json"
+    bad_partial.write_text('{"runs": true, "reasons": "bad"}')
+    updated_partial = update_ledger(bad_partial, ["QUOTE_MISSING"], [], False)
+    assert updated_partial["runs"] == 1 and updated_partial["reasons"]["QUOTE_MISSING"]["seen"] == 1
+
+    updated_nested = update_ledger(nested, ["QUOTE_MISSING"], [], True)
+    assert nested.exists() and updated_nested["retries_improved"] == 1
+
+
+def test_assess_and_answer_handles_none_violations():
+    from answer import assess_and_answer
+
+    class Chat:
+        def parse(self, **kwargs):
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=model_answer(), content=None))])
+
+    counters = dict(mistral_chat=0)
+    ans, claims, _, _ = assess_and_answer(
+        SimpleNamespace(chat=Chat()), "unit-model", query(), [group(violations=None)], {}, counters
+    )
+    assert len(ans.claims) == 1 and len(claims) == 1 and counters["mistral_chat"] == 1
+
+
+def test_retry_failure_and_budget_skip_recorded_in_gaps(tmp_path, monkeypatch):
+    bad = model_answer(excerpts=[dict(source_id="unit-source", quote="invented quote")])
+
+    class FailingRetryChat:
+        calls = 0
+
+        def parse(self, **kwargs):
+            FailingRetryChat.calls += 1
+            if FailingRetryChat.calls == 1:
+                return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=bad, content=None))])
+            raise TimeoutError("retry timeout")
+
+    hit = SearchHit(group_id="unit-source", rank=1, score=1.0, group=group())
+    ledger = tmp_path / "lessons.json"
+    r = run(query(), lambda q, limit: [hit], lambda q, limit: [], None, "unit-index",
+            SimpleNamespace(chat=FailingRetryChat()), "unit-model", {}, lessons_path=ledger)
+    assert FailingRetryChat.calls == 2
+    assert r.attempts[1] == {"attempt": 2, "error": "TimeoutError"}
+    assert any("RETRY_FAILED: TimeoutError" in g for g in r.gaps)
+    saved = json.loads(ledger.read_text())
+    assert saved["retries"] == 1 and saved["retries_improved"] == 0
+
+    import demo as demo_mod
+    now = [0.0]
+    monkeypatch.setattr(demo_mod.time, "monotonic", lambda: now[0])
+
+    class ExhaustingFirstChat:
+        calls = 0
+
+        def parse(self, **kwargs):
+            ExhaustingFirstChat.calls += 1
+            now[0] = 61.0
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=bad, content=None))])
+
+    r_timeout = run(query(), lambda q, limit: [hit], lambda q, limit: [], None, "unit-index",
+                    SimpleNamespace(chat=ExhaustingFirstChat()), "unit-model", {}, deadline_seconds=60)
+    assert ExhaustingFirstChat.calls == 1
+    assert any("TIME_BUDGET: self-correction retry skipped" in g for g in r_timeout.gaps)

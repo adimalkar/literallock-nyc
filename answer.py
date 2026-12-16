@@ -48,13 +48,25 @@ def removed_reasons(gaps):
     return [g.split(":", 1)[0] for g in gaps if ": removed claim: " in g]
 
 
+def _default_ledger():
+    return {"runs": 0, "runs_with_rejections": 0, "retries": 0, "retries_improved": 0, "reasons": {}}
+
+
 def load_ledger(path):
     if path and Path(path).exists():
         try:
-            return json.loads(Path(path).read_text())
-        except ValueError:
+            data = json.loads(Path(path).read_text())
+            if isinstance(data, dict):
+                ledger = _default_ledger()
+                for key in ("runs", "runs_with_rejections", "retries", "retries_improved"):
+                    if isinstance(data.get(key), int) and not isinstance(data.get(key), bool):
+                        ledger[key] = data[key]
+                if isinstance(data.get("reasons"), dict):
+                    ledger["reasons"] = data["reasons"]
+                return ledger
+        except (ValueError, OSError):
             pass
-    return {"runs": 0, "runs_with_rejections": 0, "retries": 0, "retries_improved": 0, "reasons": {}}
+    return _default_ledger()
 
 
 def lessons_from(ledger):
@@ -66,6 +78,7 @@ def update_ledger(path, first_reasons, retry_reasons=None, retry_used=False):
     if not path:
         return None
     try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
         with _LEDGER_LOCK, open(str(path) + ".lock", "a") as lockfile:
             fcntl.flock(lockfile, fcntl.LOCK_EX)
             try:
@@ -105,6 +118,22 @@ def _model_words(claim):
     return text
 
 
+def _raw_rows_issue(g):
+    """Check retained raw_rows provenance and scope when present on an InspectionGroup."""
+    raw_rows = getattr(g, "raw_rows", None)
+    if raw_rows is None:
+        return None
+    retained = {row.get("row_id"): (row.get("fields") or {}) for row in raw_rows}
+    if any(rid not in retained for rid in g.raw_row_ids):
+        return "PROVENANCE_MISSING"
+    if any(fields.get("camis") != g.camis or
+           str(fields.get("inspection_date", ""))[:10] != g.inspection_date_key or
+           fields.get("inspection_type") != g.inspection_type
+           for fields in retained.values()):
+        return "CLAIM_SCOPE_MISMATCH"
+    return None
+
+
 def validate_answer(answer, query, groups):
     answer = ModelAnswer.model_validate(answer)
     sources = {g.group_id: g for g in groups}
@@ -125,6 +154,13 @@ def validate_answer(answer, query, groups):
             continue
         if any(not sources[s].raw_row_ids for s in assessment.source_ids):
             gaps.append("PROVENANCE_MISSING: assessment cites evidence without raw rows")
+            continue
+        raw_issue = next((issue for s in assessment.source_ids if (issue := _raw_rows_issue(sources[s]))), None)
+        if raw_issue == "PROVENANCE_MISSING":
+            gaps.append("PROVENANCE_MISSING: assessment cites evidence without raw rows")
+            continue
+        if raw_issue == "CLAIM_SCOPE_MISMATCH":
+            gaps.append("CLAIM_SCOPE_MISMATCH: assessment cites out-of-scope evidence")
             continue
         if assessment.status == "supported" and not assessment.source_ids:
             gaps.append("VALIDATION_FAILED: supported assessment lacks sources")
@@ -159,18 +195,10 @@ def validate_answer(answer, query, groups):
             reason = "CLAIM_SCOPE_MISMATCH"
         else:
             for g in cited:
-                raw_rows = getattr(g, "raw_rows", None)
-                if raw_rows is not None:
-                    retained = {row.get("row_id"): (row.get("fields") or {}) for row in raw_rows}
-                    if any(rid not in retained for rid in g.raw_row_ids):
-                        reason = "PROVENANCE_MISSING"
-                        break
-                    if any(fields.get("camis") != g.camis or
-                           str(fields.get("inspection_date", ""))[:10] != g.inspection_date_key or
-                           fields.get("inspection_type") != g.inspection_type
-                           for fields in retained.values()):
-                        reason = "CLAIM_SCOPE_MISMATCH"
-                        break
+                raw_issue = _raw_rows_issue(g)
+                if raw_issue:
+                    reason = raw_issue
+                    break
                 scalar_conflict = any(len(getattr(g, field, []) or []) > 1 for field in ["grade_values", "score_values"])
                 if scalar_conflict and re.search(r"\b(grade|score)\b", claim.text, re.I):
                     reason = "GROUP_CONFLICT"
@@ -201,7 +229,7 @@ def assess_and_answer(client, model, query, groups, snapshot, counters, timeout_
     payload = {"query": query.model_dump(), "snapshot": snapshot,
                "sources": [g.model_dump(include=source_fields) for g in groups]}
     for source, group in zip(payload["sources"], groups):
-        options = [v.get("violation_description") for v in getattr(group, "violations", [])
+        options = [v.get("violation_description") for v in (getattr(group, "violations", None) or [])
                    if v.get("violation_description") and v["violation_description"] in group.body]
         source["exact_excerpt_options"] = options[:12]
     system = SYSTEM_PROMPT

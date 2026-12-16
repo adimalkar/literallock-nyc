@@ -13,10 +13,13 @@ def make_query(question, camis=None, inspection_date_key=None, inspection_type=N
             raise ValueError("Select an inspection date with CAMIS")
     elif inspection_date_key is not None or inspection_type is not None:
         raise ValueError("Date/type narrowing requires an explicit CAMIS")
-    if inspection_type is not None and (not isinstance(inspection_type, str) or not inspection_type.strip()):
+    if inspection_type is not None and (not isinstance(inspection_type, str) or not inspection_type.strip()
+                                        or inspection_type != inspection_type.strip()):
         raise ValueError("Inspection type must be a nonempty string or None")
+    if borough is not None and (not isinstance(borough, str) or not borough.strip() or borough != borough.strip()):
+        raise ValueError("Borough must be a nonempty string or None")
     if inspection_date_key:
-        if date.fromisoformat(inspection_date_key).isoformat() != inspection_date_key:
+        if not isinstance(inspection_date_key, str) or date.fromisoformat(inspection_date_key).isoformat() != inspection_date_key:
             raise ValueError("Inspection date must be YYYY-MM-DD")
     entity = camis is not None
     return QuerySpec(question=question, camis=camis, inspection_date_key=inspection_date_key,
