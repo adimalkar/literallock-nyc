@@ -52,6 +52,10 @@ def _default_ledger():
     return {"runs": 0, "runs_with_rejections": 0, "retries": 0, "retries_improved": 0, "reasons": {}}
 
 
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def load_ledger(path):
     if path and Path(path).exists():
         try:
@@ -59,10 +63,18 @@ def load_ledger(path):
             if isinstance(data, dict):
                 ledger = _default_ledger()
                 for key in ("runs", "runs_with_rejections", "retries", "retries_improved"):
-                    if isinstance(data.get(key), int) and not isinstance(data.get(key), bool):
+                    if _is_int(data.get(key)):
                         ledger[key] = data[key]
-                if isinstance(data.get("reasons"), dict):
-                    ledger["reasons"] = data["reasons"]
+                raw_reasons = data.get("reasons")
+                if isinstance(raw_reasons, dict):
+                    reasons = {}
+                    for code, entry in raw_reasons.items():
+                        if isinstance(code, str) and isinstance(entry, dict):
+                            reasons[code] = {
+                                "seen": entry["seen"] if _is_int(entry.get("seen")) else 0,
+                                "fixed_by_retry": entry["fixed_by_retry"] if _is_int(entry.get("fixed_by_retry")) else 0,
+                            }
+                    ledger["reasons"] = reasons
                 return ledger
         except (ValueError, OSError):
             pass
@@ -123,14 +135,25 @@ def _raw_rows_issue(g):
     raw_rows = getattr(g, "raw_rows", None)
     if raw_rows is None:
         return None
-    retained = {row.get("row_id"): (row.get("fields") or {}) for row in raw_rows}
-    if any(rid not in retained for rid in g.raw_row_ids):
+    if not isinstance(raw_rows, list) or any(not isinstance(row, dict) for row in raw_rows):
         return "PROVENANCE_MISSING"
-    if any(fields.get("camis") != g.camis or
-           str(fields.get("inspection_date", ""))[:10] != g.inspection_date_key or
-           fields.get("inspection_type") != g.inspection_type
-           for fields in retained.values()):
-        return "CLAIM_SCOPE_MISMATCH"
+    retained_ids = {row.get("row_id") for row in raw_rows}
+    if any(rid not in retained_ids for rid in g.raw_row_ids):
+        return "PROVENANCE_MISSING"
+    for row in raw_rows:
+        fields = row.get("fields")
+        if fields is None:
+            fields = {}
+        if not isinstance(fields, dict):
+            return "CLAIM_SCOPE_MISMATCH"
+        raw_date = fields.get("inspection_date")
+        if (fields.get("camis") != g.camis or
+                not isinstance(raw_date, str) or
+                len(raw_date) < 10 or
+                (len(raw_date) > 10 and raw_date[10] not in ("T", " ")) or
+                raw_date[:10] != g.inspection_date_key or
+                fields.get("inspection_type") != g.inspection_type):
+            return "CLAIM_SCOPE_MISMATCH"
     return None
 
 

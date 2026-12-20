@@ -484,3 +484,89 @@ def test_retry_failure_and_budget_skip_recorded_in_gaps(tmp_path, monkeypatch):
                     SimpleNamespace(chat=ExhaustingFirstChat()), "unit-model", {}, deadline_seconds=60)
     assert ExhaustingFirstChat.calls == 1
     assert any("TIME_BUDGET: self-correction retry skipped" in g for g in r_timeout.gaps)
+
+
+def test_raw_rows_checks_duplicate_ids_malformed_shapes_and_date_boundary():
+    dup_id_mismatch = group(raw_rows=[
+        {"row_id": "unit-row", "fields": {"camis": "99999999",
+         "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}},
+        {"row_id": "unit-row", "fields": {"camis": "00123456",
+         "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}},
+    ])
+    claims, gaps, _ = validate_answer(model_answer(), query(), [dup_id_mismatch])
+    assert claims == [] and any("CLAIM_SCOPE_MISMATCH: removed claim:" in g for g in gaps)
+
+    bad_fields = group(raw_rows=[{"row_id": "unit-row", "fields": "not-a-dict"}])
+    claims2, gaps2, _ = validate_answer(model_answer(), query(), [bad_fields])
+    assert claims2 == [] and any("CLAIM_SCOPE_MISMATCH: removed claim:" in g for g in gaps2)
+
+    bad_row = group(raw_rows=["not-a-dict"])
+    claims3, gaps3, _ = validate_answer(model_answer(), query(), [bad_row])
+    assert claims3 == [] and any("PROVENANCE_MISSING: removed claim:" in g for g in gaps3)
+
+    bad_date_suffix = group(raw_rows=[
+        {"row_id": "unit-row", "fields": {"camis": "00123456",
+         "inspection_date": "2026-01-01-extra", "inspection_type": "unit-type"}},
+    ])
+    claims4, gaps4, _ = validate_answer(model_answer(), query(), [bad_date_suffix])
+    assert claims4 == [] and any("CLAIM_SCOPE_MISMATCH: removed claim:" in g for g in gaps4)
+
+    space_date = group(raw_rows=[
+        {"row_id": "unit-row", "fields": {"camis": "00123456",
+         "inspection_date": "2026-01-01 12:30:00", "inspection_type": "unit-type"}},
+    ])
+    claims5, _, status5 = validate_answer(model_answer(), query(), [space_date])
+    assert len(claims5) == 1 and status5 == "partial"
+
+
+def test_ledger_sanitizes_malformed_reason_entries(tmp_path):
+    from answer import load_ledger, update_ledger
+
+    corrupt = tmp_path / "lessons.json"
+    corrupt.write_text(json.dumps({
+        "runs": 2,
+        "runs_with_rejections": 1,
+        "retries": 0,
+        "retries_improved": 0,
+        "reasons": {
+            "QUOTE_MISSING": {"seen": True, "fixed_by_retry": "bad"},
+            "CITATION_UNKNOWN": "not-a-dict",
+            "PROVENANCE_MISSING": {"seen": 3},
+        },
+    }))
+    loaded = load_ledger(corrupt)
+    assert loaded["reasons"] == {
+        "QUOTE_MISSING": {"seen": 0, "fixed_by_retry": 0},
+        "PROVENANCE_MISSING": {"seen": 3, "fixed_by_retry": 0},
+    }
+    updated = update_ledger(corrupt, ["QUOTE_MISSING", "CITATION_UNKNOWN"], [], True)
+    assert updated["runs"] == 3
+    assert updated["reasons"]["QUOTE_MISSING"] == {"seen": 1, "fixed_by_retry": 1}
+    assert updated["reasons"]["CITATION_UNKNOWN"] == {"seen": 1, "fixed_by_retry": 1}
+
+
+def test_fuse_rejects_conflicting_metadata_for_same_group_id():
+    a = group(group_id="same-id", camis="00123456")
+    b = group(group_id="same-id", camis="00123457")
+    lexical = [SearchHit(group_id="same-id", rank=1, score=1.0, group=a)]
+    semantic = [SearchHit(group_id="same-id", rank=1, score=0.9, group=b)]
+    with pytest.raises(ValueError, match="Conflicting metadata"):
+        fuse(query(), lexical, semantic)
+
+
+def test_recovery_rejects_mismatched_document_id_and_missing_date():
+    from contracts import QuerySpec
+
+    class MismatchedElastic:
+        def search(self, **kwargs):
+            return {"hits": {"total": {"value": 1}, "hits": [{"_id": "other-id", "_source": group().model_dump()}]}}
+
+    counters = dict(recovery_rounds=0, recovery_logical=0, elastic_logical=0)
+    rows, gaps, total = recover(MismatchedElastic(), "owned", query(), counters)
+    assert rows == [] and total is None and "LOOKUP_FAILED" in gaps[0] and "ValueError" in gaps[0]
+
+    bad_counters = dict(recovery_rounds=0, recovery_logical=0, elastic_logical=0)
+    no_date_query = QuerySpec(question="q", camis="00123456")
+    with pytest.raises(ValueError, match="inspection_date_key"):
+        recover(MismatchedElastic(), "owned", no_date_query, bad_counters)
+    assert bad_counters["recovery_rounds"] == 0

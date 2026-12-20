@@ -6,6 +6,8 @@ from scope import admission
 def recover(es, index, query, counters):
     if not query.camis:
         return [], [], None
+    if not query.inspection_date_key:
+        raise ValueError("Exact recovery requires inspection_date_key")
     if counters["recovery_rounds"] >= 1:
         raise RuntimeError("Recovery round budget exhausted")
     counters["recovery_rounds"] += 1
@@ -22,7 +24,12 @@ def recover(es, index, query, counters):
         hits = response["hits"]["hits"]
         total = response["hits"]["total"]
         total = total["value"] if isinstance(total, dict) else total
-        groups = [InspectionGroup.model_validate(h["_source"]) for h in hits]
+        groups = []
+        for h in hits:
+            group = InspectionGroup.model_validate(h["_source"])
+            if "_id" in h and group.group_id != h["_id"]:
+                raise ValueError(f"Document _id {h['_id']} does not match group_id {group.group_id}")
+            groups.append(group)
         rows = []
         for group in groups:
             accepted, reason = admission(query, group)
