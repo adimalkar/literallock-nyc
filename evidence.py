@@ -14,8 +14,18 @@ def fuse(query, lexical, semantic, k=60):
             if hit.group_id in seen:
                 continue
             seen.add(hit.group_id)
-            row = candidates.setdefault(hit.group_id, {"group_id": hit.group_id, "group": hit.group,
-                                                       "fused_score": 0.0, "provenance": "initial"})
+            existing = candidates.get(hit.group_id)
+            if existing is None:
+                row = {"group_id": hit.group_id, "group": hit.group,
+                       "fused_score": 0.0, "provenance": "initial"}
+                candidates[hit.group_id] = row
+            else:
+                eg = existing["group"]
+                if (eg.camis, eg.inspection_date_key, eg.inspection_type, eg.scope_status) != (
+                        hit.group.camis, hit.group.inspection_date_key,
+                        hit.group.inspection_type, hit.group.scope_status):
+                    raise ValueError(f"Conflicting metadata for group_id {hit.group_id}")
+                row = existing
             row[branch + "_rank"] = hit.rank
             row[branch + "_score"] = hit.score
             row["fused_score"] += weight / (k + hit.rank)
