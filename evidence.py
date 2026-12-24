@@ -2,8 +2,22 @@ from contracts import SearchHit
 from scope import admission
 
 
+def _group_identity_key(g):
+    return (
+        g.camis,
+        g.inspection_date_key,
+        g.inspection_type,
+        g.scope_status,
+        getattr(g, "boro", None),
+        tuple(g.raw_row_ids),
+        g.body,
+    )
+
+
 def fuse(query, lexical, semantic, k=60):
     """Weighted RRF; never mix incomparable raw branch scores."""
+    if isinstance(k, bool) or not isinstance(k, (int, float)) or k <= 0:
+        raise ValueError("RRF constant k must be positive")
     candidates = {}
     for branch, hits, weight in [("lexical", lexical, query.lexical_weight), ("semantic", semantic, query.semantic_weight)]:
         seen = set()
@@ -20,10 +34,7 @@ def fuse(query, lexical, semantic, k=60):
                        "fused_score": 0.0, "provenance": "initial"}
                 candidates[hit.group_id] = row
             else:
-                eg = existing["group"]
-                if (eg.camis, eg.inspection_date_key, eg.inspection_type, eg.scope_status) != (
-                        hit.group.camis, hit.group.inspection_date_key,
-                        hit.group.inspection_type, hit.group.scope_status):
+                if _group_identity_key(existing["group"]) != _group_identity_key(hit.group):
                     raise ValueError(f"Conflicting metadata for group_id {hit.group_id}")
                 row = existing
             row[branch + "_rank"] = hit.rank

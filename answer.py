@@ -120,14 +120,31 @@ def _update_ledger_locked(path, first_reasons, retry_reasons, retry_used):
     return ledger
 
 
+_COMPLETENESS_RE = re.compile(r"\b(all|every|complete|entire|only|no other)\b", re.I)
+
+
 def _model_words(claim):
     """Claim text minus its verbatim excerpts (already checked against the source body), so
     source wording such as 'cleaning on all sides' is not mistaken for a completeness claim."""
     text = claim.text
     for e in claim.excerpts:
-        if e.quote.strip():
-            text = text.replace(e.quote, " ")
+        quote = e.quote.strip()
+        if not quote:
+            continue
+        # Do not let a quote consisting solely of completeness words mask the model's own prose.
+        stripped = re.sub(r"[^A-Za-z0-9\s]+", " ", quote).strip()
+        if not stripped or not _COMPLETENESS_RE.sub("", stripped).strip():
+            continue
+        text = text.replace(e.quote, " ", 1)
     return text
+
+
+def _has_scalar_conflict(g):
+    for field in ("grade_values", "score_values"):
+        vals = getattr(g, field, None)
+        if isinstance(vals, (list, tuple, set)) and len(vals) > 1:
+            return True
+    return False
 
 
 def _raw_rows_issue(g):
@@ -137,7 +154,9 @@ def _raw_rows_issue(g):
         return None
     if not isinstance(raw_rows, list) or any(not isinstance(row, dict) for row in raw_rows):
         return "PROVENANCE_MISSING"
-    retained_ids = {row.get("row_id") for row in raw_rows}
+    if any(not isinstance(row.get("row_id"), str) or not row.get("row_id") for row in raw_rows):
+        return "PROVENANCE_MISSING"
+    retained_ids = {row["row_id"] for row in raw_rows}
     if any(rid not in retained_ids for rid in g.raw_row_ids):
         return "PROVENANCE_MISSING"
     for row in raw_rows:
@@ -210,7 +229,7 @@ def validate_answer(answer, query, groups):
             reason = "QUOTE_MISSING"
         elif set(claim.source_ids) != {e.source_id for e in claim.excerpts}:
             reason = "QUOTE_MISSING"
-        elif re.search(r"\b(all|every|complete|entire|only|no other)\b", _model_words(claim), re.I):
+        elif _COMPLETENESS_RE.search(_model_words(claim)):
             reason = "COMPLETENESS_UNPROVEN"
         elif any(token != claim.camis for token in re.findall(r"\b\d{8}\b", claim.text)):
             reason = "CLAIM_SCOPE_MISMATCH"
@@ -222,8 +241,7 @@ def validate_answer(answer, query, groups):
                 if raw_issue:
                     reason = raw_issue
                     break
-                scalar_conflict = any(len(getattr(g, field, []) or []) > 1 for field in ["grade_values", "score_values"])
-                if scalar_conflict and re.search(r"\b(grade|score)\b", claim.text, re.I):
+                if _has_scalar_conflict(g) and re.search(r"\b(grade[ds]?|score[ds]?)\b", claim.text, re.I):
                     reason = "GROUP_CONFLICT"
                     break
         if reason:
