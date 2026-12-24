@@ -570,3 +570,118 @@ def test_recovery_rejects_mismatched_document_id_and_missing_date():
     with pytest.raises(ValueError, match="inspection_date_key"):
         recover(MismatchedElastic(), "owned", no_date_query, bad_counters)
     assert bad_counters["recovery_rounds"] == 0
+
+
+def test_resolve_does_not_disambiguate_using_tokens_from_dba_name():
+    from resolve import resolve
+
+    groups = [
+        {"camis": "11111111", "dba": "BROOKLYN BAGEL", "address": "100 FLATBUSH AVE",
+         "boro": "Brooklyn", "street": "FLATBUSH AVENUE", "zipcode": "11217", "inspection_date_key": "2026-10-05"},
+        {"camis": "22222222", "dba": "BROOKLYN BAGEL", "address": "200 BROADWAY",
+         "boro": "Manhattan", "street": "BROADWAY", "zipcode": "10012", "inspection_date_key": "2026-10-05"},
+        {"camis": "33333333", "dba": "CHURCH STREET CAFE", "address": "10 CHURCH ST",
+         "boro": "Manhattan", "street": "CHURCH STREET", "zipcode": "10007", "inspection_date_key": "2026-10-05"},
+        {"camis": "44444444", "dba": "CHURCH STREET CAFE", "address": "20 FULTON ST",
+         "boro": "Manhattan", "street": "FULTON STREET", "zipcode": "10038", "inspection_date_key": "2026-10-05"},
+    ]
+    r_name_only = resolve("What violations were recorded at Brooklyn Bagel?", groups)
+    assert r_name_only["status"] == "ambiguous" and r_name_only["camis"] is None
+
+    r_explicit_boro = resolve("What violations were recorded at Brooklyn Bagel in Brooklyn?", groups)
+    assert r_explicit_boro["status"] == "resolved_by_attributes" and r_explicit_boro["camis"] == "11111111"
+
+    r_other_boro = resolve("What violations were recorded at Brooklyn Bagel in Manhattan?", groups)
+    assert r_other_boro["status"] == "resolved_by_attributes" and r_other_boro["camis"] == "22222222"
+
+    r_street_in_dba = resolve("What violations were recorded at Church Street Cafe?", groups)
+    assert r_street_in_dba["status"] == "ambiguous" and r_street_in_dba["camis"] is None
+
+    r_explicit_street = resolve("Church Street Cafe on Church Street", groups)
+    assert r_explicit_street["status"] == "resolved_by_attributes" and r_explicit_street["camis"] == "33333333"
+
+
+def test_auto_scope_ignores_malformed_inspection_date_keys():
+    groups = [
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BLVD",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": "10473", "inspection_date_key": "nodate"},
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BLVD",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": "10473", "inspection_date_key": "2026-1-5"},
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BLVD",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": "10473", "inspection_date_key": "2026-10-05"},
+    ]
+    s_latest = auto_scope("What did Subway in the Bronx get?", groups)
+    assert s_latest["mode"] == "entity" and s_latest["date"] == "2026-10-05"
+
+    s_absent = auto_scope("What did Subway in the Bronx get on October 9?", groups)
+    assert s_absent["mode"] == "entity" and s_absent["date"] == "2026-10-09"
+
+    only_bad = groups[:2]
+    s_only_bad = auto_scope("What did Subway in the Bronx get on October 9?", only_bad)
+    assert s_only_bad["mode"] == "entity" and s_only_bad["date"] is None
+
+
+def test_completeness_check_blocks_short_quote_and_repeat_bypass():
+    body = "- 10F: Equipment not raised to allow cleaning on all sides."
+    bypass = model_answer(
+        text="The restaurant fixed all violations and passed all checks.",
+        excerpts=[dict(source_id="unit-source", quote="all")],
+    )
+    claims, gaps, status = validate_answer(bypass, query(), [group(body=body)])
+    assert claims == [] and status == "insufficient"
+    assert any("COMPLETENESS_UNPROVEN: removed claim:" in g for g in gaps)
+
+    punct_bypass = model_answer(
+        text="The restaurant passed only this check.",
+        excerpts=[dict(source_id="unit-source", quote="only.")],
+    )
+    claims_p, gaps_p, _ = validate_answer(
+        punct_bypass, query(), [group(body="One violation only.")]
+    )
+    assert claims_p == []
+    assert any("COMPLETENESS_UNPROVEN: removed claim:" in g for g in gaps_p)
+
+
+def test_raw_rows_rejects_unhashable_or_empty_row_id():
+    for bad_row_id in (["list-id"], {"dict": "id"}, "", None, 123):
+        source = group(raw_rows=[{"row_id": bad_row_id, "fields": {"camis": "00123456",
+                       "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}}])
+        claims, gaps, status = validate_answer(model_answer(), query(), [source])
+        assert claims == [] and status == "insufficient"
+        assert any("PROVENANCE_MISSING: removed claim:" in g for g in gaps)
+
+
+def test_scalar_conflict_checks_container_type_and_inflections():
+    conflicting = group(score_values=["12", "20"])
+    for text in ("Scored 12: Recorded unit fixture description.",
+                 "Graded A: Recorded unit fixture description.",
+                 "Scores recorded: Recorded unit fixture description."):
+        ans = model_answer(text=text)
+        target = conflicting if "Scor" in text else group(grade_values=["A", "B"])
+        claims, gaps, _ = validate_answer(ans, query(), [target])
+        assert claims == []
+        assert any("GROUP_CONFLICT: removed claim:" in g for g in gaps)
+
+    non_list = group(grade_values="AB", score_values=12)
+    claims_ok, _, status_ok = validate_answer(model_answer(text="Score 12: Recorded unit fixture description."),
+                                              query(), [non_list])
+    assert len(claims_ok) == 1 and status_ok == "partial"
+
+
+def test_fuse_checks_boro_provenance_body_and_positive_k():
+    base = group(group_id="same-id", boro="Queens")
+    lexical = [SearchHit(group_id="same-id", rank=1, score=1.0, group=base)]
+
+    for updates in (
+        {"boro": "Manhattan"},
+        {"raw_row_ids": ["other-row"]},
+        {"body": "Tampered body text."},
+    ):
+        semantic = [SearchHit(group_id="same-id", rank=1, score=0.9,
+                              group=group(**({"group_id": "same-id", "boro": "Queens"} | updates)))]
+        with pytest.raises(ValueError, match="Conflicting metadata"):
+            fuse(query(), lexical, semantic)
+
+    for bad_k in (0, -1, False):
+        with pytest.raises(ValueError, match="positive"):
+            fuse(query(), lexical, [], k=bad_k)

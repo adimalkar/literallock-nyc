@@ -28,8 +28,8 @@ def _find_spans(q, name):
     return spans
 
 
-def name_matches(question, groups):
-    """Distinct CAMIS whose DBA appears as a whole word sequence in the question."""
+def _name_matches_with_spans(question, groups):
+    """Distinct CAMIS whose DBA appears as a whole word sequence, with surviving spans in normalized text."""
     q = _norm(question)
     matched = {}
     for g in groups:
@@ -43,11 +43,26 @@ def name_matches(question, groups):
                 matched[camis] = (g, spans)
     all_spans = [span for _, spans in matched.values() for span in spans]
     # Drop shorter DBA matches whose every occurrence falls strictly inside a longer matched DBA.
-    return {
-        camis: g
+    kept = {
+        camis: (g, [span for span in spans
+                    if not any(s1 <= span[0] and span[1] <= e1 and span != (s1, e1) for s1, e1 in all_spans)])
         for camis, (g, spans) in matched.items()
-        if any(not any(s1 <= s and e <= e1 and (s, e) != (s1, e1) for s1, e1 in all_spans) for s, e in spans)
     }
+    return q, {camis: entry for camis, entry in kept.items() if entry[1]}
+
+
+def name_matches(question, groups):
+    """Distinct CAMIS whose DBA appears as a whole word sequence in the question."""
+    _, matched = _name_matches_with_spans(question, groups)
+    return {camis: g for camis, (g, _) in matched.items()}
+
+
+def _mask_spans(q, spans):
+    chars = list(q)
+    for s, e in spans:
+        for i in range(s, e):
+            chars[i] = " "
+    return " " + re.sub(r"\s+", " ", "".join(chars)).strip() + " "
 
 
 def _street_core(street):
@@ -75,14 +90,18 @@ def resolve(question, groups):
 
     status: no_name | unique_name | resolved_by_attributes | ambiguous
     """
-    cands = name_matches(question, groups)
+    q_norm, matched = _name_matches_with_spans(question, groups)
+    cands = {camis: g for camis, (g, _) in matched.items()}
     if not cands:
         return {"status": "no_name", "candidates": {}, "camis": None, "evidence": []}
     if len(cands) == 1:
         camis = next(iter(cands))
         return {"status": "unique_name", "candidates": cands, "camis": camis,
                 "evidence": [f"only one CAMIS in this snapshot has the name '{cands[camis]['dba']}'"]}
-    scored = {c: signals(question, g) for c, g in cands.items()}
+    # Mask matched DBA spans so borough/street words inside the restaurant's own name never disambiguate it.
+    all_spans = [span for _, spans in matched.values() for span in spans]
+    residual = _mask_spans(q_norm, all_spans)
+    scored = {c: signals(residual, g) for c, g in cands.items()}
     survivors = [c for c, s in scored.items() if s]
     if len(survivors) == 1:
         c = survivors[0]
@@ -105,6 +124,18 @@ def _valid_calendar_date(year, month, day):
         return True
     except ValueError:
         return False
+
+
+def _iso_date_parts(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        d = calendar_date.fromisoformat(value)
+    except ValueError:
+        return None
+    if d.isoformat() != value:
+        return None
+    return d.year, d.month, d.day
 
 
 def _dates_in(question):
@@ -137,13 +168,16 @@ def auto_scope(question, groups):
     if res["camis"]:
         camis = res["camis"]
         steps += res["evidence"] + [f"→ CAMIS {camis} ({res['candidates'][camis]['dba']}, {res['candidates'][camis]['address']})"]
-        dates = sorted({g["inspection_date_key"] for g in groups if g["camis"] == camis and g.get("inspection_date_key")},
+        dates = sorted({d for g in groups if g["camis"] == camis
+                        and (d := g.get("inspection_date_key")) and _iso_date_parts(d)},
                        reverse=True)
         wanted = _dates_in(question)
         date = None
         if wanted:
             mon, day, year = wanted[0]
-            match = [d for d in dates if int(d[5:7]) == mon and int(d[8:10]) == day and (year is None or int(d[:4]) == year)]
+            match = [d for d in dates
+                     if (parts := _iso_date_parts(d)) is not None
+                     and parts[1] == mon and parts[2] == day and (year is None or parts[0] == year)]
             if len(match) == 1:
                 date = match[0]
                 steps.append(f"date {date} taken from your words")
@@ -153,7 +187,8 @@ def auto_scope(question, groups):
             else:
                 # Keep the user's explicit date even if absent; exact recovery then reports the gap honestly.
                 if year is None:
-                    years = [int(d[:4]) for g in groups for d in [g.get("inspection_date_key")] if d]
+                    years = [parts[0] for g in groups
+                             if (parts := _iso_date_parts(g.get("inspection_date_key"))) is not None]
                     year = max(years) if years else None
                 if year is not None and _valid_calendar_date(year, mon, day):
                     date = f"{year:04d}-{mon:02d}-{day:02d}"
