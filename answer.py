@@ -147,6 +147,10 @@ def _has_scalar_conflict(g):
     return False
 
 
+def _has_valid_row_ids(g):
+    return bool(g.raw_row_ids) and all(isinstance(rid, str) and bool(rid.strip()) for rid in g.raw_row_ids)
+
+
 def _raw_rows_issue(g):
     """Check retained raw_rows provenance and scope when present on an InspectionGroup."""
     raw_rows = getattr(g, "raw_rows", None)
@@ -154,7 +158,7 @@ def _raw_rows_issue(g):
         return None
     if not isinstance(raw_rows, list) or any(not isinstance(row, dict) for row in raw_rows):
         return "PROVENANCE_MISSING"
-    if any(not isinstance(row.get("row_id"), str) or not row.get("row_id") for row in raw_rows):
+    if any(not isinstance(row.get("row_id"), str) or not row.get("row_id").strip() for row in raw_rows):
         return "PROVENANCE_MISSING"
     retained_ids = {row["row_id"] for row in raw_rows}
     if any(rid not in retained_ids for rid in g.raw_row_ids):
@@ -194,7 +198,7 @@ def validate_answer(answer, query, groups):
         if any(not admission(query, sources[s])[0] for s in assessment.source_ids):
             gaps.append("CLAIM_SCOPE_MISMATCH: assessment cites out-of-scope evidence")
             continue
-        if any(not sources[s].raw_row_ids for s in assessment.source_ids):
+        if any(not _has_valid_row_ids(sources[s]) for s in assessment.source_ids):
             gaps.append("PROVENANCE_MISSING: assessment cites evidence without raw rows")
             continue
         raw_issue = next((issue for s in assessment.source_ids if (issue := _raw_rows_issue(sources[s]))), None)
@@ -218,13 +222,14 @@ def validate_answer(answer, query, groups):
         cited = [sources.get(s) for s in claim.source_ids]
         if any(g is None for g in cited):
             reason = "CITATION_UNKNOWN"
-        elif any(not g.raw_row_ids for g in cited):
+        elif any(not _has_valid_row_ids(g) for g in cited):
             reason = "PROVENANCE_MISSING"
         elif any(not admission(query, g)[0] or g.camis != claim.camis or
                  g.inspection_date_key != claim.inspection_date_key or
                  g.inspection_type != claim.inspection_type for g in cited):
             reason = "CLAIM_SCOPE_MISMATCH"
         elif any(e.source_id not in claim.source_ids or not e.quote.strip() or
+                 not any(ch.isalnum() for ch in e.quote) or
                  e.quote not in sources[e.source_id].body for e in claim.excerpts):
             reason = "QUOTE_MISSING"
         elif set(claim.source_ids) != {e.source_id for e in claim.excerpts}:
