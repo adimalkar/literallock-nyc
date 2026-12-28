@@ -1,3 +1,5 @@
+import math
+
 from contracts import SearchHit
 from scope import admission
 
@@ -10,14 +12,18 @@ def _group_identity_key(g):
         g.scope_status,
         getattr(g, "boro", None),
         tuple(g.raw_row_ids),
+        getattr(g, "grade_values", None),
+        getattr(g, "score_values", None),
+        getattr(g, "conflicts", None),
+        getattr(g, "raw_rows", None),
         g.body,
     )
 
 
 def fuse(query, lexical, semantic, k=60):
     """Weighted RRF; never mix incomparable raw branch scores."""
-    if isinstance(k, bool) or not isinstance(k, (int, float)) or k <= 0:
-        raise ValueError("RRF constant k must be positive")
+    if isinstance(k, bool) or not isinstance(k, (int, float)) or not math.isfinite(k) or k <= 0:
+        raise ValueError("RRF constant k must be a finite positive number")
     candidates = {}
     for branch, hits, weight in [("lexical", lexical, query.lexical_weight), ("semantic", semantic, query.semantic_weight)]:
         seen = set()
@@ -47,6 +53,10 @@ def fuse(query, lexical, semantic, k=60):
 
 
 def select_bundle(candidates, max_groups=4, max_chars=24000):
+    if isinstance(max_groups, bool) or not isinstance(max_groups, int) or max_groups < 0:
+        raise ValueError("max_groups must be a non-negative integer")
+    if isinstance(max_chars, bool) or not isinstance(max_chars, int) or max_chars < 0:
+        raise ValueError("max_chars must be a non-negative integer")
     bundle, gaps, used = [], [], 0
     eligible = [r for r in candidates if r["accepted"]]
     if len(eligible) > max_groups:

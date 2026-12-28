@@ -58,31 +58,46 @@ def name_matches(question, groups):
 
 
 def _mask_spans(q, spans):
-    chars = list(q)
-    for s, e in spans:
-        for i in range(s, e):
-            chars[i] = " "
-    return " " + re.sub(r"\s+", " ", "".join(chars)).strip() + " "
+    if not spans:
+        return q
+    merged = []
+    for s, e in sorted(spans):
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    parts = []
+    cursor = 0
+    for s, e in merged:
+        parts.append(q[cursor:s])
+        # Keep a non-matching boundary so words separated by a masked DBA never become adjacent.
+        parts.append(" | ")
+        cursor = e
+    parts.append(q[cursor:])
+    return " " + re.sub(r"\s+", " ", "".join(parts)).strip() + " "
 
 
 def _street_core(street):
     return [t for t in _norm(street).split() if t not in STREET_SUFFIXES and len(t) >= 3 and not t.isdigit()]
 
 
-def signals(question, g):
-    """Attributes of candidate g that the user explicitly typed."""
-    q = _norm(question)
+def _signals_norm(q_norm, g):
     found = []
     boro = _norm(g.get("boro")).strip()
-    if boro and f" {boro} " in q:
+    if boro and f" {boro} " in q_norm:
         found.append(f"borough '{g['boro']}'")
     zipcode = _norm(g.get("zipcode")).strip()
-    if zipcode and f" {zipcode} " in q:
+    if zipcode and f" {zipcode} " in q_norm:
         found.append(f"ZIP '{str(g['zipcode']).strip()}'")
     core = _street_core(g.get("street"))
-    if core and all(f" {t} " in q for t in core):
+    if core and all(f" {t} " in q_norm for t in core):
         found.append(f"street '{g['street'].strip()}'")
     return found
+
+
+def signals(question, g):
+    """Attributes of candidate g that the user explicitly typed."""
+    return _signals_norm(_norm(question), g)
 
 
 def resolve(question, groups):
@@ -101,7 +116,7 @@ def resolve(question, groups):
     # Mask matched DBA spans so borough/street words inside the restaurant's own name never disambiguate it.
     all_spans = [span for _, spans in matched.values() for span in spans]
     residual = _mask_spans(q_norm, all_spans)
-    scored = {c: signals(residual, g) for c, g in cands.items()}
+    scored = {c: _signals_norm(residual, g) for c, g in cands.items()}
     survivors = [c for c, s in scored.items() if s]
     if len(survivors) == 1:
         c = survivors[0]
@@ -199,8 +214,11 @@ def auto_scope(question, groups):
             steps.append(f"no date given → {date}, the latest date in this snapshot for this CAMIS "
                          "(not necessarily the latest city inspection)")
         return {"mode": "entity", "camis": camis, "date": date, "borough": None, "resolution": res, "steps": steps}
-    borough = next((v for k, v in BOROUGHS.items() if f" {k} " in q), None)
+    boroughs = [v for k, v in BOROUGHS.items() if f" {k} " in q]
+    borough = boroughs[0] if len(boroughs) == 1 else None
     steps.append("no restaurant name found → conceptual question across restaurants")
     if borough:
         steps.append(f"borough '{borough}' taken literally from your words → filter on both branches")
+    elif len(boroughs) > 1:
+        steps.append(f"multiple boroughs named ({', '.join(boroughs)}) → no single-borough filter applied")
     return {"mode": "conceptual", "camis": None, "date": None, "borough": borough, "resolution": res, "steps": steps}

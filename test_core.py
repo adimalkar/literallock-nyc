@@ -685,3 +685,101 @@ def test_fuse_checks_boro_provenance_body_and_positive_k():
     for bad_k in (0, -1, False):
         with pytest.raises(ValueError, match="positive"):
             fuse(query(), lexical, [], k=bad_k)
+
+
+def test_mask_spans_does_not_join_words_across_removed_dba():
+    from resolve import resolve
+
+    groups = [
+        {"camis": "11111111", "dba": "CAFE", "address": "10 MAIN ST",
+         "boro": "Staten Island", "street": "MAIN STREET", "zipcode": "10301", "inspection_date_key": "2026-10-05"},
+        {"camis": "22222222", "dba": "CAFE", "address": "20 FLATBUSH AVE",
+         "boro": "Brooklyn", "street": "FLATBUSH AVENUE", "zipcode": "11226", "inspection_date_key": "2026-10-05"},
+    ]
+    r_split = resolve("Staten Cafe Island", groups)
+    assert r_split["status"] == "ambiguous" and r_split["camis"] is None
+
+    r_real = resolve("Cafe in Staten Island", groups)
+    assert r_real["status"] == "resolved_by_attributes" and r_real["camis"] == "11111111"
+
+    r_overlap = resolve("Compare Cafe in Brooklyn and Staten Island", groups)
+    assert r_overlap["status"] == "ambiguous" and r_overlap["camis"] is None
+
+
+def test_auto_scope_does_not_pick_arbitrary_borough_when_multiple_named():
+    groups = [
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BLVD",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": "10473", "inspection_date_key": "2026-10-05"},
+    ]
+    s_multi = auto_scope("Compare mice violations in Queens and Brooklyn", groups)
+    assert s_multi["mode"] == "conceptual" and s_multi["borough"] is None
+    assert any("multiple boroughs" in step for step in s_multi["steps"])
+
+    s_single = auto_scope("Which Queens restaurants had mice?", groups)
+    assert s_single["mode"] == "conceptual" and s_single["borough"] == "Queens"
+
+
+def test_validate_answer_rejects_blank_row_ids_and_punctuation_only_quotes():
+    for bad_ids in ([""], ["   "], ["unit-row", "  "]):
+        source = group(raw_row_ids=bad_ids)
+        claims, gaps, status = validate_answer(model_answer(), query(), [source])
+        assert claims == [] and status == "insufficient"
+        assert any("PROVENANCE_MISSING: assessment" in g for g in gaps)
+        assert any("PROVENANCE_MISSING: removed claim:" in g for g in gaps)
+
+    ws_raw_row = group(raw_row_ids=["   "], raw_rows=[
+        {"row_id": "   ", "fields": {"camis": "00123456",
+         "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}},
+    ])
+    claims_ws, gaps_ws, _ = validate_answer(model_answer(), query(), [ws_raw_row])
+    assert claims_ws == [] and any("PROVENANCE_MISSING: removed claim:" in g for g in gaps_ws)
+
+    extra_ws_raw_row = group(raw_rows=[
+        {"row_id": "unit-row", "fields": {"camis": "00123456",
+         "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}},
+        {"row_id": "   ", "fields": {"camis": "00123456",
+         "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}},
+    ])
+    claims_extra, gaps_extra, _ = validate_answer(model_answer(), query(), [extra_ws_raw_row])
+    assert claims_extra == [] and any("PROVENANCE_MISSING: removed claim:" in g for g in gaps_extra)
+
+    for punct in (".", "...", "-", "   "):
+        ans = model_answer(excerpts=[dict(source_id="unit-source", quote=punct)])
+        claims_p, gaps_p, status_p = validate_answer(ans, query(), [group(body="Finding - recorded... ok.")])
+        assert claims_p == [] and status_p == "insufficient"
+        assert any("QUOTE_MISSING: removed claim:" in g for g in gaps_p)
+
+
+def test_fuse_checks_scalar_conflict_and_raw_rows_and_non_finite_k():
+    base = group(group_id="same-id", score_values=["12"], grade_values=["A"], conflicts=[],
+                 raw_rows=[{"row_id": "unit-row", "fields": {"camis": "00123456",
+                            "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}}])
+    lexical = [SearchHit(group_id="same-id", rank=1, score=1.0, group=base)]
+
+    for updates in (
+        {"score_values": ["12", "20"]},
+        {"grade_values": ["A", "B"]},
+        {"conflicts": ["score"]},
+        {"raw_rows": [{"row_id": "unit-row", "fields": {"camis": "99999999",
+                       "inspection_date": "2026-01-01T00:00:00", "inspection_type": "unit-type"}}]},
+        {"raw_rows": None},
+    ):
+        semantic = [SearchHit(group_id="same-id", rank=1, score=0.9, group=base.model_copy(update=updates))]
+        with pytest.raises(ValueError, match="Conflicting metadata"):
+            fuse(query(), lexical, semantic)
+
+    for bad_k in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="finite positive"):
+            fuse(query(), lexical, [], k=bad_k)
+
+
+def test_select_bundle_rejects_negative_or_bool_caps():
+    candidates = [dict(accepted=True, group=group())]
+    for bad_groups in (-1, True):
+        with pytest.raises(ValueError, match="max_groups"):
+            select_bundle(candidates, max_groups=bad_groups)
+    for bad_chars in (-1, False):
+        with pytest.raises(ValueError, match="max_chars"):
+            select_bundle(candidates, max_chars=bad_chars)
+    assert select_bundle(candidates, max_groups=0)[0] == []
+    assert select_bundle(candidates, max_chars=0)[0] == []
