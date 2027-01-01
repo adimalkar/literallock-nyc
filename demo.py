@@ -37,7 +37,10 @@ def run(query, lexical_search, semantic_search, es, index, mistral_client=None,
         if time.monotonic() - start < deadline_seconds:
             rows, gaps, total = recover(es, index, query, result.counters)
             existing_ids = {r["group_id"] for r in result.candidates}
-            result.candidates.extend(r for r in rows if r["group_id"] not in existing_ids)
+            for row in rows:
+                if row["group_id"] not in existing_ids:
+                    existing_ids.add(row["group_id"])
+                    result.candidates.append(row)
             result.gaps.extend(gaps)
             result.recovery_total = total
             emit("recovery", rows=rows, gaps=gaps, total=total)

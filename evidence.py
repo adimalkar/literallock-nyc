@@ -26,14 +26,13 @@ def fuse(query, lexical, semantic, k=60):
         raise ValueError("RRF constant k must be a finite positive number")
     candidates = {}
     for branch, hits, weight in [("lexical", lexical, query.lexical_weight), ("semantic", semantic, query.semantic_weight)]:
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not math.isfinite(weight) or weight < 0:
+            raise ValueError(f"{branch} weight must be a finite non-negative number")
         seen = set()
         for hit in hits:
             hit = SearchHit.model_validate(hit)
             if hit.group_id != hit.group.group_id or hit.rank < 1:
                 raise ValueError("Invalid retrieval identity/rank")
-            if hit.group_id in seen:
-                continue
-            seen.add(hit.group_id)
             existing = candidates.get(hit.group_id)
             if existing is None:
                 row = {"group_id": hit.group_id, "group": hit.group,
@@ -43,6 +42,9 @@ def fuse(query, lexical, semantic, k=60):
                 if _group_identity_key(existing["group"]) != _group_identity_key(hit.group):
                     raise ValueError(f"Conflicting metadata for group_id {hit.group_id}")
                 row = existing
+            if hit.group_id in seen:
+                continue
+            seen.add(hit.group_id)
             row[branch + "_rank"] = hit.rank
             row[branch + "_score"] = hit.score
             row["fused_score"] += weight / (k + hit.rank)

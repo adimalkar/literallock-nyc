@@ -783,3 +783,114 @@ def test_select_bundle_rejects_negative_or_bool_caps():
             select_bundle(candidates, max_chars=bad_chars)
     assert select_bundle(candidates, max_groups=0)[0] == []
     assert select_bundle(candidates, max_chars=0)[0] == []
+
+
+def test_auto_scope_preserves_date_appearance_order_and_handles_int_zipcode():
+    from resolve import resolve
+
+    groups = [
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BLVD",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": 10473, "inspection_date_key": "2026-10-05"},
+        {"camis": "41367337", "dba": "SUBWAY", "address": "1646 BRUCKNER BLVD",
+         "boro": "Bronx", "street": "BRUCKNER BOULEVARD", "zipcode": 10473, "inspection_date_key": "2024-03-08"},
+        {"camis": "41456579", "dba": "SUBWAY", "address": "2000 CHURCH AVE",
+         "boro": "Brooklyn", "street": "CHURCH AVENUE", "zipcode": 11226, "inspection_date_key": "2026-10-05"},
+    ]
+    r_int_zip = resolve("Subway 10473", groups)
+    assert r_int_zip["status"] == "resolved_by_attributes" and r_int_zip["camis"] == "41367337"
+
+    s_month_first = auto_scope(
+        "What did Subway in the Bronx get on March 8, 2024 compared to 2026-10-05?", groups
+    )
+    assert s_month_first["mode"] == "entity" and s_month_first["date"] == "2024-03-08"
+
+    s_iso_first = auto_scope(
+        "What did Subway in the Bronx get on 2024-03-08 compared to October 5, 2026?", groups
+    )
+    assert s_iso_first["mode"] == "entity" and s_iso_first["date"] == "2024-03-08"
+
+    s_invalid_then_valid = auto_scope(
+        "What did Subway in the Bronx get on 2026-02-30 or March 8, 2024?", groups
+    )
+    assert s_invalid_then_valid["mode"] == "entity" and s_invalid_then_valid["date"] == "2024-03-08"
+
+
+def test_fuse_checks_same_branch_conflicts_and_validates_weights():
+    a = group(group_id="same-id", camis="00123456")
+    b = group(group_id="same-id", camis="00123457")
+    dup_conflict = [
+        SearchHit(group_id="same-id", rank=1, score=1.0, group=a),
+        SearchHit(group_id="same-id", rank=2, score=0.5, group=b),
+    ]
+    with pytest.raises(ValueError, match="Conflicting metadata"):
+        fuse(query(), dup_conflict, [])
+
+    dup_identical = [
+        SearchHit(group_id="same-id", rank=1, score=1.0, group=a),
+        SearchHit(group_id="same-id", rank=2, score=0.5, group=a),
+    ]
+    rows = fuse(query(), dup_identical, [])
+    assert len(rows) == 1 and rows[0]["lexical_rank"] == 1
+    assert rows[0]["fused_score"] == query().lexical_weight / 61
+
+    for bad_weight in (-0.1, float("nan"), float("inf"), True):
+        bad_q = query().model_copy(update={"lexical_weight": bad_weight})
+        with pytest.raises(ValueError, match="weight"):
+            fuse(bad_q, [], [])
+
+
+def test_recovery_rejects_inconsistent_totals_and_demo_deduplicates_recovery_rows():
+    class BadTotalElastic:
+        def __init__(self, total, hits):
+            self._total = total
+            self._hits = hits
+
+        def search(self, **kwargs):
+            return {"hits": {"total": self._total, "hits": self._hits}}
+
+    one_hit = [{"_id": "unit-source", "_source": group().model_dump()}]
+    for bad_total in (False, -1, "1", {"value": 0}):
+        counters = dict(recovery_rounds=0, recovery_logical=0, elastic_logical=0)
+        rows, gaps, total = recover(BadTotalElastic(bad_total, one_hit), "owned", query(), counters)
+        assert rows == [] and total is None and "LOOKUP_FAILED" in gaps[0]
+
+    class DupRecoveryElastic:
+        def search(self, **kwargs):
+            return {"hits": {"total": {"value": 2}, "hits": one_hit * 2}}
+
+    r = run(query(), lambda q, limit: [], lambda q, limit: [], DupRecoveryElastic(), "owned")
+    assert [c["group_id"] for c in r.candidates] == ["unit-source"]
+
+
+def test_scalar_conflict_via_conflicts_field_gerunds_and_nonneg_ledger(tmp_path):
+    from answer import load_ledger, update_ledger
+
+    for text, conflict_field in (
+        ("Scoring 12: Recorded unit fixture description.", "score"),
+        ("Grading A: Recorded unit fixture description.", "grade"),
+    ):
+        ans = model_answer(text=text)
+        source = group(conflicts=[conflict_field])
+        claims, gaps, status = validate_answer(ans, query(), [source])
+        assert claims == [] and status == "insufficient"
+        assert any("GROUP_CONFLICT: removed claim:" in g for g in gaps)
+
+    bad_ledger = tmp_path / "lessons.json"
+    bad_ledger.write_text(json.dumps({
+        "runs": -3,
+        "runs_with_rejections": -1,
+        "retries": -2,
+        "retries_improved": -1,
+        "reasons": {"QUOTE_MISSING": {"seen": -4, "fixed_by_retry": -2}},
+    }))
+    loaded = load_ledger(bad_ledger)
+    assert loaded == {
+        "runs": 0,
+        "runs_with_rejections": 0,
+        "retries": 0,
+        "retries_improved": 0,
+        "reasons": {"QUOTE_MISSING": {"seen": 0, "fixed_by_retry": 0}},
+    }
+    updated = update_ledger(bad_ledger, ["QUOTE_MISSING"], [], True)
+    assert updated["runs"] == 1
+    assert updated["reasons"]["QUOTE_MISSING"] == {"seen": 1, "fixed_by_retry": 1}

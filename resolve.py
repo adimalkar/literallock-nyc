@@ -86,9 +86,10 @@ def _signals_norm(q_norm, g):
     boro = _norm(g.get("boro")).strip()
     if boro and f" {boro} " in q_norm:
         found.append(f"borough '{g['boro']}'")
-    zipcode = _norm(g.get("zipcode")).strip()
+    raw_zip = g.get("zipcode")
+    zipcode = _norm(str(raw_zip)).strip() if raw_zip is not None and not isinstance(raw_zip, bool) else ""
     if zipcode and f" {zipcode} " in q_norm:
-        found.append(f"ZIP '{str(g['zipcode']).strip()}'")
+        found.append(f"ZIP '{str(raw_zip).strip()}'")
     core = _street_core(g.get("street"))
     if core and all(f" {t} " in q_norm for t in core):
         found.append(f"street '{g['street'].strip()}'")
@@ -153,20 +154,28 @@ def _iso_date_parts(value):
     return d.year, d.month, d.day
 
 
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+_MONTH_DATE_RE = re.compile(
+    r"\b(January|February|March|April|May|June|July|August|September|October|"
+    r"November|December)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b",
+    re.I,
+)
+
+
 def _dates_in(question):
     """Explicit dates the user typed: ISO YYYY-MM-DD or 'October 5[, 2026]'. Returns (month, day, year|None)."""
-    out = []
-    for y, m, d in re.findall(r"\b(\d{4})-(\d{2})-(\d{2})\b", question):
-        yy, mm, dd = int(y), int(m), int(d)
+    found = []
+    for m in _ISO_DATE_RE.finditer(question):
+        yy, mm, dd = int(m.group(1)), int(m.group(2)), int(m.group(3))
         if _valid_calendar_date(yy, mm, dd):
-            out.append((mm, dd, yy))
-    for mon, day, year in re.findall(r"\b(January|February|March|April|May|June|July|August|September|October|"
-                                     r"November|December)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s+(\d{4}))?\b", question, re.I):
-        mm, dd = MONTHS[mon.upper()], int(day)
-        yy = int(year) if year else None
+            found.append((m.start(), (mm, dd, yy)))
+    for m in _MONTH_DATE_RE.finditer(question):
+        mm, dd = MONTHS[m.group(1).upper()], int(m.group(2))
+        yy = int(m.group(3)) if m.group(3) else None
         if _valid_calendar_date(yy if yy is not None else 2024, mm, dd):
-            out.append((mm, dd, yy))
-    return out
+            found.append((m.start(), (mm, dd, yy)))
+    found.sort(key=lambda item: item[0])
+    return [date_parts for _, date_parts in found]
 
 
 def auto_scope(question, groups):
