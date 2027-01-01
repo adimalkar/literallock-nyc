@@ -52,8 +52,8 @@ def _default_ledger():
     return {"runs": 0, "runs_with_rejections": 0, "retries": 0, "retries_improved": 0, "reasons": {}}
 
 
-def _is_int(value):
-    return isinstance(value, int) and not isinstance(value, bool)
+def _is_nonneg_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def load_ledger(path):
@@ -63,7 +63,7 @@ def load_ledger(path):
             if isinstance(data, dict):
                 ledger = _default_ledger()
                 for key in ("runs", "runs_with_rejections", "retries", "retries_improved"):
-                    if _is_int(data.get(key)):
+                    if _is_nonneg_int(data.get(key)):
                         ledger[key] = data[key]
                 raw_reasons = data.get("reasons")
                 if isinstance(raw_reasons, dict):
@@ -71,8 +71,8 @@ def load_ledger(path):
                     for code, entry in raw_reasons.items():
                         if isinstance(code, str) and isinstance(entry, dict):
                             reasons[code] = {
-                                "seen": entry["seen"] if _is_int(entry.get("seen")) else 0,
-                                "fixed_by_retry": entry["fixed_by_retry"] if _is_int(entry.get("fixed_by_retry")) else 0,
+                                "seen": entry["seen"] if _is_nonneg_int(entry.get("seen")) else 0,
+                                "fixed_by_retry": entry["fixed_by_retry"] if _is_nonneg_int(entry.get("fixed_by_retry")) else 0,
                             }
                     ledger["reasons"] = reasons
                 return ledger
@@ -144,6 +144,9 @@ def _has_scalar_conflict(g):
         vals = getattr(g, field, None)
         if isinstance(vals, (list, tuple, set)) and len(vals) > 1:
             return True
+    conflicts = getattr(g, "conflicts", None)
+    if isinstance(conflicts, (list, tuple, set)) and any(c in ("grade", "score") for c in conflicts):
+        return True
     return False
 
 
@@ -246,7 +249,7 @@ def validate_answer(answer, query, groups):
                 if raw_issue:
                     reason = raw_issue
                     break
-                if _has_scalar_conflict(g) and re.search(r"\b(grade[ds]?|score[ds]?)\b", claim.text, re.I):
+                if _has_scalar_conflict(g) and re.search(r"\b(grade[ds]?|grading|score[ds]?|scoring)\b", claim.text, re.I):
                     reason = "GROUP_CONFLICT"
                     break
         if reason:

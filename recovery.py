@@ -24,6 +24,10 @@ def recover(es, index, query, counters):
         hits = response["hits"]["hits"]
         total = response["hits"]["total"]
         total = total["value"] if isinstance(total, dict) else total
+        if isinstance(total, bool) or not isinstance(total, int) or total < 0:
+            raise ValueError(f"Invalid recovery hit total: {total!r}")
+        if total < len(hits):
+            raise ValueError(f"Inconsistent recovery hit total {total} < returned hits {len(hits)}")
         groups = []
         for h in hits:
             group = InspectionGroup.model_validate(h["_source"])
